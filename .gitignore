@@ -424,3 +424,13 @@ FodyWeavers.xsd
 
 # Official VS Code C# Dev Kit Extension exclusion
 #*.lscache
+
+# Additional .NET / MAUI generated files
+**/bin/
+**/obj/
+**/TestResults/
+**/artifacts/
+**/.vs/
+*.user
+*.suo
+*.log
