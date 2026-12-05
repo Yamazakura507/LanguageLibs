@@ -1,4 +1,5 @@
 using Language.Core.Events;
+using Language.Core.Models;
 
 namespace Language.Core.Interfaces;
 
@@ -32,4 +33,12 @@ public interface ILanguagePackProvider
     /// <param name="value">Receives the translated value when the key exists.</param>
     /// <returns><see langword="true"/> when the key exists; otherwise, <see langword="false"/>.</returns>
     bool TryGetString(string key, out string value);
+
+    /// <summary>
+    /// Attempts to resolve a complete resource, including optional control-type and bindable-property metadata.
+    /// </summary>
+    /// <param name="key">The case-sensitive resource key.</param>
+    /// <param name="resource">Receives the resource when the key exists.</param>
+    /// <returns><see langword="true"/> when the resource exists; otherwise, <see langword="false"/>.</returns>
+    bool TryGetResource(string key, out LanguageResource resource);
 }

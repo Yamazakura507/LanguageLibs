@@ -16,7 +16,7 @@ public sealed class LanguagePackService : ILanguagePackProvider, IDisposable
     private readonly bool ownsHttpClient;
     private readonly SemaphoreSlim loadGate = new(1, 1);
     private readonly object sync = new();
-    private IReadOnlyDictionary<string, string> translations = new Dictionary<string, string>(StringComparer.Ordinal);
+    private IReadOnlyDictionary<string, LanguageResource> resources = new Dictionary<string, LanguageResource>(StringComparer.Ordinal);
     private string currentPackName = string.Empty;
     private PackSource? source;
     private FileSystemWatcher? fileWatcher;
@@ -61,7 +61,7 @@ public sealed class LanguagePackService : ILanguagePackProvider, IDisposable
 
         lock (sync)
         {
-            return translations.TryGetValue(key, out string? value) ? value : fallback ?? key;
+            return resources.TryGetValue(key, out LanguageResource? resource) ? resource.Value : fallback ?? key;
         }
     }
 
@@ -72,7 +72,27 @@ public sealed class LanguagePackService : ILanguagePackProvider, IDisposable
 
         lock (sync)
         {
-            return translations.TryGetValue(key, out value!);
+            if (resources.TryGetValue(key, out LanguageResource? resource))
+            {
+                value = resource.Value;
+
+                return true;
+            }
+
+            value = string.Empty;
+
+            return false;
+        }
+    }
+
+    /// <inheritdoc />
+    public bool TryGetResource(string key, out LanguageResource resource)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(key);
+
+        lock (sync)
+        {
+            return resources.TryGetValue(key, out resource!);
         }
     }
 
@@ -104,9 +124,9 @@ public sealed class LanguagePackService : ILanguagePackProvider, IDisposable
         try
         {
             await using Stream stream = await httpClient.GetStreamAsync(uri, cancellationToken).ConfigureAwait(false);
-            Dictionary<string, string> translations = await ParseAsync(stream, cancellationToken).ConfigureAwait(false);
+            Dictionary<string, LanguageResource> loaded = await ParseAsync(stream, cancellationToken).ConfigureAwait(false);
 
-            ApplyPack(translations, packName ?? uri.ToString(), new PackSource(uri, null, null, null, false));
+            ApplyPack(loaded, packName ?? uri.ToString(), new PackSource(uri, null, null, null, false));
             ReplaceFileWatcher(null);
         }
         finally
@@ -142,10 +162,10 @@ public sealed class LanguagePackService : ILanguagePackProvider, IDisposable
                 bufferSize: 81920,
                 options: FileOptions.Asynchronous | FileOptions.SequentialScan);
 
-            Dictionary<string, string> translations = await ParseAsync(stream, cancellationToken).ConfigureAwait(false);
+            Dictionary<string, LanguageResource> loaded = await ParseAsync(stream, cancellationToken).ConfigureAwait(false);
             FileSystemWatcher? watcher = watchForChanges ? CreateFileWatcher(fullPath) : null;
 
-            ApplyPack(translations, Path.GetFileNameWithoutExtension(fullPath),
+            ApplyPack(loaded, Path.GetFileNameWithoutExtension(fullPath),
                 new PackSource(null, fullPath, null, Path.GetFileNameWithoutExtension(fullPath), watchForChanges));
             ReplaceFileWatcher(watcher);
         }
@@ -171,7 +191,7 @@ public sealed class LanguagePackService : ILanguagePackProvider, IDisposable
 
         try
         {
-            using MemoryStream buffer = new ();
+            using MemoryStream buffer = new();
 
             await stream.CopyToAsync(buffer, cancellationToken).ConfigureAwait(false);
             await LoadFromBytesAsync(buffer.ToArray(), packName, cancellationToken).ConfigureAwait(false);
@@ -199,11 +219,11 @@ public sealed class LanguagePackService : ILanguagePackProvider, IDisposable
 
         try
         {
-            using MemoryStream stream = new (copy, writable: false);
-            Dictionary<string, string> translations = await ParseAsync(stream, cancellationToken).ConfigureAwait(false);
+            using MemoryStream stream = new(copy, writable: false);
+            Dictionary<string, LanguageResource> loaded = await ParseAsync(stream, cancellationToken).ConfigureAwait(false);
             string name = packName ?? "Memory";
 
-            ApplyPack(translations, name, new PackSource(null, null, copy, name, false));
+            ApplyPack(loaded, name, new PackSource(null, null, copy, name, false));
             ReplaceFileWatcher(null);
         }
         finally
@@ -259,7 +279,7 @@ public sealed class LanguagePackService : ILanguagePackProvider, IDisposable
 
         ThrowIfDisposed();
 
-        CancellationTokenSource cts = new ();
+        CancellationTokenSource cts = new();
         CancellationTokenSource? previous;
 
         lock (sync)
@@ -305,66 +325,118 @@ public sealed class LanguagePackService : ILanguagePackProvider, IDisposable
         GC.SuppressFinalize(this);
     }
 
-    private static async Task<Dictionary<string, string>> ParseAsync(Stream stream, CancellationToken cancellationToken)
+    private static async Task<Dictionary<string, LanguageResource>> ParseAsync(Stream stream, CancellationToken cancellationToken)
     {
         using JsonDocument document = await JsonDocument.ParseAsync(
             stream,
-            new JsonDocumentOptions 
-            { 
-                AllowTrailingCommas = true, 
-                CommentHandling = JsonCommentHandling.Skip 
+            new JsonDocumentOptions
+            {
+                AllowTrailingCommas = true,
+                CommentHandling = JsonCommentHandling.Skip
             },
             cancellationToken).ConfigureAwait(false);
 
         if (document.RootElement.ValueKind != JsonValueKind.Object) throw new JsonException("A language pack must have a JSON object at its root.");
 
-        Dictionary<string, string> translations = new (StringComparer.Ordinal);
+        Dictionary<string, LanguageResource> result = new(StringComparer.Ordinal);
 
-        FlattenObject(document.RootElement, string.Empty, translations);
+        if (document.RootElement.TryGetProperty("resources", out JsonElement resourceRoot))
+        {
+            if (resourceRoot.ValueKind != JsonValueKind.Object) throw new JsonException("The 'resources' member must be a JSON object.");
 
-        return translations;
+            FlattenResources(resourceRoot, string.Empty, result);
+        }
+        else
+        {
+            foreach (JsonProperty property in document.RootElement.EnumerateObject())
+            {
+                if (property.Name is "$schema" or "language" or "$language" or "$displayName" or "metadata") continue;
+
+                AddResource(property.Value, property.Name, result);
+            }
+        }
+
+        return result;
     }
 
-    private static void FlattenObject(JsonElement element, string prefix, IDictionary<string, string> translations)
+    private static void FlattenResources(JsonElement element, string prefix, IDictionary<string, LanguageResource> resources)
     {
         foreach (JsonProperty property in element.EnumerateObject())
         {
             string key = string.IsNullOrEmpty(prefix) ? property.Name : $"{prefix}.{property.Name}";
-            JsonElement value = property.Value;
 
-            switch (value.ValueKind)
-            {
-                case JsonValueKind.Object:
-                    FlattenObject(value, key, translations);
-                    break;
-                case JsonValueKind.String:
-                    translations[key] = value.GetString() ?? string.Empty;
-                    break;
-                case JsonValueKind.Number:
-                case JsonValueKind.True:
-                case JsonValueKind.False:
-                case JsonValueKind.Array:
-                    translations[key] = value.GetRawText();
-                    break;
-                case JsonValueKind.Null:
-                case JsonValueKind.Undefined:
-                    break;
-            }
+            AddResource(property.Value, key, resources);
         }
     }
 
-    private void ApplyPack(Dictionary<string, string> translations, string packName, PackSource source)
+    private static void AddResource(JsonElement value, string key, IDictionary<string, LanguageResource> resources)
+    {
+        switch (value.ValueKind)
+        {
+            case JsonValueKind.Object:
+                if (value.TryGetProperty("value", out JsonElement textValue))
+                {
+                    if (textValue.ValueKind is not (JsonValueKind.String or JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False))
+                        throw new JsonException($"Resource '{key}' must have a scalar 'value'.");
+
+                    string text = textValue.ValueKind == JsonValueKind.String ? textValue.GetString() ?? string.Empty : textValue.GetRawText();
+                    string? targetType = null;
+                    string? targetProperty = null;
+
+                    if (value.TryGetProperty("target", out JsonElement target))
+                    {
+                        if (target.ValueKind != JsonValueKind.Object) throw new JsonException($"Resource '{key}' has an invalid 'target' declaration.");
+                        if (target.TryGetProperty("type", out JsonElement typeElement)) targetType = typeElement.GetString();
+                        if (target.TryGetProperty("property", out JsonElement propertyElement)) targetProperty = propertyElement.GetString();
+                    }
+                    else
+                    {
+                        if (value.TryGetProperty("targetType", out JsonElement typeElement)) targetType = typeElement.GetString();
+                        if (value.TryGetProperty("targetProperty", out JsonElement propertyElement)) targetProperty = propertyElement.GetString();
+                    }
+
+                    try
+                    {
+                        resources[key] = new LanguageResource(text, targetType, targetProperty);
+                    }
+                    catch (ArgumentException exception)
+                    {
+                        throw new JsonException($"Resource '{key}' has invalid target metadata.", exception);
+                    }
+                }
+                else
+                {
+                    FlattenResources(value, key, resources);
+                }
+
+                break;
+            case JsonValueKind.String:
+                resources[key] = new LanguageResource(value.GetString() ?? string.Empty);
+                break;
+            case JsonValueKind.Number:
+            case JsonValueKind.True:
+            case JsonValueKind.False:
+            case JsonValueKind.Array:
+                resources[key] = new LanguageResource(value.GetRawText());
+                break;
+            case JsonValueKind.Null:
+            case JsonValueKind.Undefined:
+                break;
+        }
+    }
+
+    private void ApplyPack(Dictionary<string, LanguageResource> resources, string packName, PackSource source)
     {
         lock (sync)
         {
             ThrowIfDisposed();
 
-            this.translations = translations;
+            this.resources = resources;
             currentPackName = packName;
             this.source = source;
         }
 
-        PackChanged?.Invoke(this, new LanguagePackChangedEventArgs(packName, translations.Count));
+        PackChanged?.Invoke(this, new LanguagePackChangedEventArgs(packName, resources.Count));
     }
 
     private FileSystemWatcher? CreateFileWatcher(string path)
@@ -376,7 +448,7 @@ public sealed class LanguagePackService : ILanguagePackProvider, IDisposable
 
         try
         {
-            FileSystemWatcher watcher = new (directory, fileName)
+            FileSystemWatcher watcher = new(directory, fileName)
             {
                 NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size,
                 IncludeSubdirectories = false,
@@ -421,7 +493,7 @@ public sealed class LanguagePackService : ILanguagePackProvider, IDisposable
 
     private void ScheduleFileReload()
     {
-        CancellationTokenSource next = new ();
+        CancellationTokenSource next = new();
         CancellationTokenSource? previous = Interlocked.Exchange(ref fileReloadCts, next);
 
         previous?.Cancel();
@@ -439,7 +511,6 @@ public sealed class LanguagePackService : ILanguagePackProvider, IDisposable
         }
         catch (OperationCanceledException) when (cts.IsCancellationRequested)
         {
-
         }
         catch (Exception exception)
         {
@@ -456,7 +527,7 @@ public sealed class LanguagePackService : ILanguagePackProvider, IDisposable
     {
         try
         {
-            using PeriodicTimer timer = new (interval);
+            using PeriodicTimer timer = new(interval);
 
             while (await timer.WaitForNextTickAsync(cts.Token).ConfigureAwait(false))
             {
@@ -476,7 +547,6 @@ public sealed class LanguagePackService : ILanguagePackProvider, IDisposable
         }
         catch (OperationCanceledException) when (cts.IsCancellationRequested)
         {
-
         }
     }
 
@@ -493,11 +563,17 @@ public sealed class LanguagePackService : ILanguagePackProvider, IDisposable
         }
         catch (ObjectDisposedException)
         {
-
         }
 
         cts.Dispose();
     }
 
     private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(disposed, this);
+
+    private sealed class RefreshHandle(Action stop) : IDisposable
+    {
+        private Action? stopAction = stop;
+
+        public void Dispose() => Interlocked.Exchange(ref stopAction, null)?.Invoke();
+    }
 }
