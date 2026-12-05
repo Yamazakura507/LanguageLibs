@@ -111,6 +111,8 @@ if (languages.TryGetResource("Inputs.NamePlaceholder", out var resource))
 
 A successful load replaces the active resource dictionary atomically and raises `PackChanged`. Failed loads leave the previous pack active.
 
+`LoadFromBytesAsync`, `LoadFromJsonAsync` and `ReloadAsync` return `ValueTask`. In-memory JSON is parsed directly from bytes without wrapping it in an asynchronous `MemoryStream` read, allowing the common uncontended path to complete synchronously without allocating a `Task`. `ReloadAsync` also forwards this value task for retained in-memory sources. The other asynchronous APIs retain `Task` because they perform general stream, file or HTTP I/O, where the operation is expected to suspend; wrapping those tasks in `ValueTask` would not remove the underlying task allocation.
+
 ### Reloading
 
 - `ReloadAsync()` reloads the last successful source.

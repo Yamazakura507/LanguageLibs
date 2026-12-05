@@ -209,7 +209,8 @@ public sealed class LanguagePackService : ILanguagePackProvider, IDisposable
     /// <param name="json">The UTF-8 encoded JSON document.</param>
     /// <param name="packName">An optional display name for the pack.</param>
     /// <param name="cancellationToken">A token used to cancel parsing.</param>
-    public async Task LoadFromBytesAsync(ReadOnlyMemory<byte> json, string? packName = null, CancellationToken cancellationToken = default)
+    /// <returns>A value task that completes when the in-memory pack is activated.</returns>
+    public async ValueTask LoadFromBytesAsync(ReadOnlyMemory<byte> json, string? packName = null, CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
 
@@ -219,8 +220,7 @@ public sealed class LanguagePackService : ILanguagePackProvider, IDisposable
 
         try
         {
-            using MemoryStream stream = new(copy, writable: false);
-            Dictionary<string, LanguageResource> loaded = await ParseAsync(stream, cancellationToken).ConfigureAwait(false);
+            Dictionary<string, LanguageResource> loaded = Parse(copy);
             string name = packName ?? "Memory";
 
             ApplyPack(loaded, name, new PackSource(null, null, copy, name, false));
@@ -238,7 +238,8 @@ public sealed class LanguagePackService : ILanguagePackProvider, IDisposable
     /// <param name="json">The JSON object containing the translations.</param>
     /// <param name="packName">An optional display name for the pack.</param>
     /// <param name="cancellationToken">A token used to cancel parsing.</param>
-    public Task LoadFromJsonAsync(string json, string? packName = null, CancellationToken cancellationToken = default)
+    /// <returns>A value task that completes when the in-memory pack is activated.</returns>
+    public ValueTask LoadFromJsonAsync(string json, string? packName = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(json);
 
@@ -250,7 +251,8 @@ public sealed class LanguagePackService : ILanguagePackProvider, IDisposable
     /// and in-memory sources are replayed from the retained byte array.
     /// </summary>
     /// <param name="cancellationToken">A token used to cancel the reload.</param>
-    public async Task ReloadAsync(CancellationToken cancellationToken = default)
+    /// <returns>A value task representing the reload operation.</returns>
+    public ValueTask ReloadAsync(CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
 
@@ -261,10 +263,16 @@ public sealed class LanguagePackService : ILanguagePackProvider, IDisposable
             source = this.source ?? throw new InvalidOperationException("No language pack has been loaded yet.");
         }
 
-        if (source.Uri is not null) await LoadFromUriAsync(source.Uri, source.PackName, cancellationToken).ConfigureAwait(false);
-        else if (source.FilePath is not null) await LoadFromFileAsync(source.FilePath, source.WatchFileChanges, cancellationToken).ConfigureAwait(false);
-        else if (source.Bytes is not null) await LoadFromBytesAsync(source.Bytes, source.PackName, cancellationToken).ConfigureAwait(false);
-        else throw new InvalidOperationException("The previous language-pack source is unavailable.");
+        if (source.Uri is not null)
+            return new ValueTask(LoadFromUriAsync(source.Uri, source.PackName, cancellationToken));
+
+        if (source.FilePath is not null)
+            return new ValueTask(LoadFromFileAsync(source.FilePath, source.WatchFileChanges, cancellationToken));
+
+        if (source.Bytes is not null)
+            return LoadFromBytesAsync(source.Bytes, source.PackName, cancellationToken);
+
+        throw new InvalidOperationException("The previous language-pack source is unavailable.");
     }
 
     /// <summary>
@@ -325,22 +333,33 @@ public sealed class LanguagePackService : ILanguagePackProvider, IDisposable
         GC.SuppressFinalize(this);
     }
 
+    private static readonly JsonDocumentOptions JsonOptions = new()
+    {
+        AllowTrailingCommas = true,
+        CommentHandling = JsonCommentHandling.Skip
+    };
+
     private static async Task<Dictionary<string, LanguageResource>> ParseAsync(Stream stream, CancellationToken cancellationToken)
     {
-        using JsonDocument document = await JsonDocument.ParseAsync(
-            stream,
-            new JsonDocumentOptions
-            {
-                AllowTrailingCommas = true,
-                CommentHandling = JsonCommentHandling.Skip
-            },
-            cancellationToken).ConfigureAwait(false);
+        using JsonDocument document = await JsonDocument.ParseAsync(stream, JsonOptions, cancellationToken).ConfigureAwait(false);
 
-        if (document.RootElement.ValueKind != JsonValueKind.Object) throw new JsonException("A language pack must have a JSON object at its root.");
+        return ParseDocument(document.RootElement);
+    }
+
+    private static Dictionary<string, LanguageResource> Parse(ReadOnlyMemory<byte> json)
+    {
+        using JsonDocument document = JsonDocument.Parse(json, JsonOptions);
+
+        return ParseDocument(document.RootElement);
+    }
+
+    private static Dictionary<string, LanguageResource> ParseDocument(JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object) throw new JsonException("A language pack must have a JSON object at its root.");
 
         Dictionary<string, LanguageResource> result = new(StringComparer.Ordinal);
 
-        if (document.RootElement.TryGetProperty("resources", out JsonElement resourceRoot))
+        if (root.TryGetProperty("resources", out JsonElement resourceRoot))
         {
             if (resourceRoot.ValueKind != JsonValueKind.Object) throw new JsonException("The 'resources' member must be a JSON object.");
 
@@ -348,7 +367,7 @@ public sealed class LanguagePackService : ILanguagePackProvider, IDisposable
         }
         else
         {
-            foreach (JsonProperty property in document.RootElement.EnumerateObject())
+            foreach (JsonProperty property in root.EnumerateObject())
             {
                 if (property.Name is "$schema" or "language" or "$language" or "$displayName" or "metadata") continue;
 
